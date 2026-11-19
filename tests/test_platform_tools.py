@@ -58,6 +58,21 @@ class FakePro:
             "created_at": 1200,
         }]
         self.schedule = {"cadence": "daily", "next_scan_at": 5000}
+        self.review = {
+            "scope_id": 1,
+            "pattern": "*.example.com",
+            "saved": False,
+            "settings": {
+                "ai_review_profile": "normal",
+                "ai_host_timeout": 600,
+                "ai_review_timeout": 7200,
+                "max_iterations": 80,
+                "credit_budget": 30000,
+                "ai_credit_budget_per_host": 5000,
+            },
+            "hosts": ["a.example.com"],
+            "host_overrides": {},
+        }
 
     def _check(self, name):
         if name in self.fail:
@@ -87,6 +102,55 @@ class FakePro:
         self.calls.append(("get_schedule", scope_id))
         self._check("get_schedule")
         return dict(self.schedule)
+
+    def get_ai_review_settings(self, scope_id):
+        self.calls.append(("get_ai_review_settings", scope_id))
+        self._check("get_ai_review_settings")
+        return {**self.review, "settings": dict(self.review["settings"]),
+                "hosts": list(self.review["hosts"]),
+                "host_overrides": dict(self.review["host_overrides"])}
+
+    def set_ai_review_settings(self, scope_id, body):
+        self.calls.append(("set_ai_review_settings", scope_id, dict(body)))
+        self._check("set_ai_review_settings")
+        profiles = {
+            "lite": {"ai_host_timeout": 300, "ai_review_timeout": 1800,
+                     "max_iterations": 40, "credit_budget": 10000,
+                     "ai_credit_budget_per_host": 1500},
+            "normal": {"ai_host_timeout": 600, "ai_review_timeout": 7200,
+                       "max_iterations": 80, "credit_budget": 30000,
+                       "ai_credit_budget_per_host": 5000},
+            "aggressive": {"ai_host_timeout": 1800,
+                           "ai_review_timeout": 21600,
+                           "max_iterations": 200, "credit_budget": 100000,
+                           "ai_credit_budget_per_host": 15000},
+            "uncapped": {"ai_host_timeout": None, "ai_review_timeout": None,
+                         "max_iterations": None, "credit_budget": None,
+                         "ai_credit_budget_per_host": None},
+        }
+        fields = ("ai_host_timeout", "ai_review_timeout", "max_iterations",
+                  "credit_budget", "ai_credit_budget_per_host")
+        if body.get("clear_default"):
+            profile = "normal"
+            values = dict(profiles[profile])
+            self.review["saved"] = False
+        else:
+            profile = body.get("ai_review_profile")
+            if profile in profiles:
+                values = dict(profiles[profile])
+                if any(field in body and body[field] != values[field]
+                       for field in fields):
+                    profile = "custom"
+            else:
+                profile = profile or "custom"
+                values = {field: self.review["settings"].get(field)
+                          for field in fields}
+            for field in fields:
+                if field in body:
+                    values[field] = body[field]
+            self.review["saved"] = True
+        self.review["settings"] = {"ai_review_profile": profile, **values}
+        return self.get_ai_review_settings(scope_id)
 
     def get_finding(self, finding_id):
         self.calls.append(("get_finding", finding_id))
@@ -296,6 +360,60 @@ def test_finding_lifecycle_mutations(tools, fake):
     assert fake.activities[-1]["action"] == "unmark_informative"
 
 
+def test_set_scope_review_applies_profile_and_reads_back(tools, fake):
+    out = _call(tools["set_scope_review"], scope="*.example.com",
+                profile="aggressive")
+    assert "aggressive" in out
+    assert "| Layer | Profile |" in out
+    assert "Scope default" in out
+    assert "Effective new scan" in out
+    assert "1800" in out
+    assert "15000" in out
+    assert ("set_ai_review_settings", 1, {
+        "save_default": True, "ai_review_profile": "aggressive",
+    }) in fake.calls
+    assert ("get_ai_review_settings", 1) in fake.calls
+    assert fake.activities[-1]["action"] == "set_scope_review"
+
+
+def test_set_scope_review_explicit_limits_imply_custom(tools, fake):
+    out = _call(tools["set_scope_review"], scope="1", profile="lite",
+                host_timeout=42, iterations="10", credit_budget=999)
+    assert "custom" in out
+    body = next(call[2] for call in fake.calls
+                if call[0] == "set_ai_review_settings")
+    assert body["ai_host_timeout"] == 42
+    assert body["max_iterations"] == 10
+    assert body["credit_budget"] == 999
+    assert "42" in out and "10" in out and "999" in out
+
+
+def test_set_scope_review_clear_inherits_normal(tools, fake):
+    out = _call(tools["set_scope_review"], scope="*.example.com",
+                profile="inherit")
+    assert "inherits Normal" in out
+    assert "normal" in out
+    body = next(call[2] for call in fake.calls
+                if call[0] == "set_ai_review_settings")
+    assert body == {"save_default": True, "clear_default": True}
+
+
+def test_set_scope_review_rejects_bad_profile_and_empty_change(tools):
+    out = _call(tools["set_scope_review"], scope="*.example.com",
+                profile="turbo")
+    assert out.startswith("error:")
+    out = _call(tools["set_scope_review"], scope="*.example.com")
+    assert out.startswith("error:")
+    assert "profile or at least one" in out
+
+
+def test_set_scope_review_clear_rejects_explicit_limits(tools):
+    out = _call(tools["set_scope_review"], scope="*.example.com",
+                profile="inherit", host_timeout=5)
+    assert out.startswith("error:")
+    assert "cannot be combined" in out
+
+
 ERROR_CASES = [
     ("list_scopes", {}, "list_scopes"),
     ("list_hosts", {"scope": "*.example.com"}, "list_hosts"),
@@ -306,6 +424,8 @@ ERROR_CASES = [
     ("list_schedules", {"scope": "*.example.com"}, "get_schedule"),
     ("set_schedule", {"scope": "*.example.com", "cadence": "daily"},
      "get_schedule"),
+    ("set_scope_review", {"scope": "*.example.com", "profile": "lite"},
+     "set_ai_review_settings"),
     ("recheck_finding", {"finding_id": 7}, "verify_fix"),
     ("resolve_finding", {"finding_id": 7}, "set_finding_status"),
     ("reopen_finding", {"finding_id": 7}, "set_finding_status"),

@@ -27,6 +27,46 @@ DEFAULT_TIMEOUT = 15
 CADENCES = ("off", "hourly", "6h", "daily", "weekly")
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 STATUSES = ("open", "pending_recheck", "closed", "informative")
+REVIEW_PROFILES = ("lite", "normal", "aggressive", "uncapped", "custom")
+# Canonical Eyry Pro 0.1.11 review profiles. Kept here so the read-back can
+# show the effective layer even when the scope has no saved override.
+REVIEW_PROFILE_VALUES = {
+    "lite": {
+        "ai_host_timeout": 5 * 60,
+        "max_iterations": 40,
+        "ai_credit_budget_per_host": 1_500,
+        "ai_review_timeout": 30 * 60,
+        "credit_budget": 10_000,
+    },
+    "normal": {
+        "ai_host_timeout": 10 * 60,
+        "max_iterations": 80,
+        "ai_credit_budget_per_host": 5_000,
+        "ai_review_timeout": 2 * 60 * 60,
+        "credit_budget": 30_000,
+    },
+    "aggressive": {
+        "ai_host_timeout": 30 * 60,
+        "max_iterations": 200,
+        "ai_credit_budget_per_host": 15_000,
+        "ai_review_timeout": 6 * 60 * 60,
+        "credit_budget": 100_000,
+    },
+    "uncapped": {
+        "ai_host_timeout": None,
+        "max_iterations": None,
+        "ai_credit_budget_per_host": None,
+        "ai_review_timeout": None,
+        "credit_budget": None,
+    },
+}
+_REVIEW_FIELDS = (
+    ("ai_host_timeout", "Host timeout"),
+    ("ai_review_timeout", "Review timeout"),
+    ("max_iterations", "Iterations"),
+    ("ai_credit_budget_per_host", "Credits/host"),
+    ("credit_budget", "Scan credits"),
+)
 
 
 class ProAPIError(Exception):
@@ -108,6 +148,10 @@ class ProClient:
     def get_schedule(self, scope_id: int) -> dict:
         return self.request("GET", f"/api/scopes/{scope_id}/schedule")
 
+    def get_ai_review_settings(self, scope_id: int) -> dict:
+        return self.request(
+            "GET", f"/api/scopes/{scope_id}/ai-review-settings")
+
     def get_finding(self, finding_id: int) -> dict:
         return self.request("GET", f"/api/findings/{finding_id}")
 
@@ -134,6 +178,10 @@ class ProClient:
     def set_schedule(self, scope_id: int, cadence: str) -> dict:
         return self.request("PUT", f"/api/scopes/{scope_id}/schedule",
                             body={"cadence": cadence})
+
+    def set_ai_review_settings(self, scope_id: int, body: dict) -> dict:
+        return self.request(
+            "PUT", f"/api/scopes/{scope_id}/ai-review-settings", body=body)
 
     def verify_fix(self, finding_id: int) -> dict:
         return self.request("POST", f"/api/findings/{finding_id}/verify-fix")
@@ -190,6 +238,41 @@ def _as_bool(value) -> bool:
         return value
     text = str(value or "").strip().lower()
     return text in ("1", "true", "yes", "on", "enabled")
+
+
+def _review_int(value, label: str) -> int | None:
+    """Parse a review limit; explicit uncapped words become null."""
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ("uncapped", "none", "null", "off"):
+        return None
+    try:
+        number = int(text)
+    except (TypeError, ValueError):
+        raise ProAPIError(f"{label} must be seconds/iterations/credits")
+    if number < 0:
+        raise ProAPIError(f"{label} must not be negative")
+    return number
+
+
+def _review_text(value) -> str:
+    return "uncapped" if value is None else str(value)
+
+
+def _review_effective(payload: dict) -> dict:
+    """Effective settings a new scan would inherit from this scope."""
+    settings = payload.get("settings") or {}
+    profile = str(settings.get("ai_review_profile") or "normal").lower()
+    canonical = REVIEW_PROFILE_VALUES.get(profile) or {}
+    out = {}
+    for field, _label in _REVIEW_FIELDS:
+        if field in canonical:
+            out[field] = canonical[field]
+        else:
+            out[field] = settings.get(field)
+    out["ai_review_profile"] = profile
+    return out
 
 
 def _when(value) -> str:
@@ -695,11 +778,81 @@ def platform_tools(agent_name: str, home=None, client=None) -> list:
         return (f"finding #{fid} returned to open "
                 f"(status={result.get('status', 'open')}){warning}")
 
+    def set_scope_review(scope: str, profile: str = "",
+                         host_timeout: int | str | None = None,
+                         review_timeout: int | str | None = None,
+                         iterations: int | str | None = None,
+                         credit_per_host: int | str | None = None,
+                         credit_budget: int | str | None = None) -> str:
+        """Set a scope's AI review profile and optional limits, then read back."""
+        raw_profile = (profile or "").strip().lower()
+        fields = {
+            "ai_host_timeout": ("host_timeout", host_timeout, "host timeout"),
+            "ai_review_timeout": ("review_timeout", review_timeout,
+                                  "review timeout"),
+            "max_iterations": ("iterations", iterations, "iterations"),
+            "ai_credit_budget_per_host": ("credit_per_host",
+                                          credit_per_host,
+                                          "credit budget per host"),
+            "credit_budget": ("credit_budget", credit_budget,
+                              "scan credit budget"),
+        }
+        body: dict = {"save_default": True}
+        try:
+            scope_item = _resolve_scope(client, scope)
+            if raw_profile in ("inherit", "clear", "default"):
+                if any(value is not None for _k, value, _l in fields.values()):
+                    return ("error: clearing to inherit cannot be combined "
+                            "with explicit limits")
+                body["clear_default"] = True
+            elif raw_profile:
+                if raw_profile not in REVIEW_PROFILES:
+                    return (f"error: profile must be one of "
+                            f"{', '.join(REVIEW_PROFILES)} or inherit")
+                body["ai_review_profile"] = raw_profile
+            for key, (_arg, value, label) in fields.items():
+                if value is not None:
+                    body[key] = _review_int(value, label)
+            if len(body) == 1:
+                return ("error: provide a profile or at least one explicit "
+                        "review limit")
+            client.set_ai_review_settings(scope_item["id"], body)
+            payload = client.get_ai_review_settings(scope_item["id"])
+        except Exception as exc:  # noqa: BLE001
+            return f"error: {exc}"
+        settings = payload.get("settings") or {}
+        effective = _review_effective(payload)
+        default_values = [settings.get(field) for field, _label in _REVIEW_FIELDS]
+        effective_values = [effective.get(field)
+                            for field, _label in _REVIEW_FIELDS]
+        table = _md_table(
+            ["Layer", "Profile"] + [label for _field, label in _REVIEW_FIELDS],
+            [
+                ["Scope default",
+                 settings.get("ai_review_profile") or "normal"]
+                + [_review_text(value) for value in default_values],
+                ["Effective new scan",
+                 effective.get("ai_review_profile") or "normal"]
+                + [_review_text(value) for value in effective_values],
+            ],
+            right=tuple(range(2, 2 + len(_REVIEW_FIELDS))),
+        )
+        saved = "saved override" if payload.get("saved") else (
+            "no override: inherits Normal")
+        warning = _audit("set_scope_review", scope_item["pattern"],
+                         f"profile={effective.get('ai_review_profile')}")
+        return (f"review settings for {scope_item['pattern']} "
+                f"(#{scope_item['id']}): {saved}{warning}\n\n{table}\n\n"
+                "Counts and limits shown are the values read back from Eyry "
+                "Pro after the write. State these effective limits to the "
+                "user; Aggressive and Uncapped raise per-host spend.")
+
     return [
         _make_tool(
             "list_scopes",
             "List Eyry Pro recon scopes with mode, verification, cadence, "
-            "host/finding counts and latest scan state.",
+            "host/finding counts and latest scan state. Any counts you quote "
+            "must come from this tool's result in this conversation.",
             list_scopes,
         ),
         _make_tool(
@@ -718,13 +871,16 @@ def platform_tools(agent_name: str, home=None, client=None) -> list:
         _make_tool(
             "scan_status",
             "Show the latest scan runs for a scope plus live stage/progress. "
-            "Args: scope (id or pattern).",
+            "Args: scope (id or pattern). Quote scan stats only from this "
+            "tool's current result, never from memory or estimates.",
             scan_status,
         ),
         _make_tool(
             "list_findings",
             "List findings with summary fields only, paginated. Args: scope "
-            "(optional id/pattern), host, severity, status, limit, offset.",
+            "(optional id/pattern), host, severity, status, limit, offset. "
+            "Finding totals and counts must come from this tool in this "
+            "conversation; do not estimate them.",
             list_findings,
         ),
         _make_tool(
@@ -750,6 +906,19 @@ def platform_tools(agent_name: str, home=None, client=None) -> list:
             "Manage a scope's scan schedule. Args: scope (id/pattern), "
             "cadence (off/hourly/6h/daily/weekly), enabled (optional).",
             set_schedule,
+        ),
+        _make_tool(
+            "set_scope_review",
+            "Set a scope's AI review profile and optional limits through Eyry "
+            "Pro, then read back the effective settings. Args: scope "
+            "(id/pattern), profile (lite/normal/aggressive/uncapped/custom or "
+            "inherit to clear), host_timeout seconds, review_timeout seconds, "
+            "iterations, credit_per_host, credit_budget. Any explicit limit "
+            "implies Custom. Aggressive and Uncapped raise per-host spend; "
+            "never set Uncapped silently, and state the effective limits back "
+            "to the user. Values returned by this tool are the only ones to "
+            "quote for this write.",
+            set_scope_review,
         ),
         _make_tool(
             "recheck_finding",

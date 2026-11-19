@@ -168,6 +168,9 @@ class TestCaptainModelAndPersona:
         assert "platform tools" in prompt
         assert "confirm before destructive" in prompt
         assert "no buzzwords" in prompt
+        assert "grounding rule for numbers" in prompt
+        assert "set_scope_review" in prompt
+        assert "never set uncapped silently" in prompt
 
     def test_identity_and_runbook_describe_platform_tools(self):
         for text in (SELF_IDENTIFY, SELF_RUNBOOK):
@@ -199,8 +202,8 @@ class TestCaptainModelAndPersona:
                          "quarterdeck_dm", "quarterdeck_list", "report_bug",
                          "list_scopes", "list_hosts", "scan_status",
                          "list_findings", "get_finding", "start_scan",
-                         "list_schedules", "set_schedule", "recheck_finding",
-                         "resolve_finding", "reopen_finding",
+                         "list_schedules", "set_schedule", "set_scope_review",
+                         "recheck_finding", "resolve_finding", "reopen_finding",
                          "mark_informative", "unmark_informative"):
             assert expected in names
 
@@ -213,7 +216,8 @@ class TestCaptainModelAndPersona:
         for platform_tool in ("list_scopes", "list_hosts", "scan_status",
                               "list_findings", "get_finding", "start_scan",
                               "list_schedules", "set_schedule",
-                              "recheck_finding", "resolve_finding",
+                              "set_scope_review", "recheck_finding",
+                              "resolve_finding",
                               "reopen_finding", "mark_informative",
                               "unmark_informative"):
             assert platform_tool not in names
