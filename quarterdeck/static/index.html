@@ -1401,6 +1401,13 @@ input:focus-visible, a:focus-visible, [role="button"]:focus-visible,
   letter-spacing: normal;
 }
 .group-field input:focus { outline: none; border-color: rgba(147, 197, 253, 0.62); box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.13); }
+/* iOS Safari zooms the page when a focused text field is below 16px. Keep chat
+   entry fields at 16px on every viewport without disabling pinch zoom. */
+#input,
+#group-name,
+#usage-panel input {
+  font-size: 16px;
+}
 .roster-label { margin: 0 0 7px; color: var(--dim-2); font: 600 11.5px/1 var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
 .group-roster { display: flex; flex-direction: column; gap: 4px; margin-bottom: 20px; }
 .roster-row {
